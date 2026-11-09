@@ -9,12 +9,12 @@ type Stage="enter"|"review"|"done"|"denied";
 const spend=(s:Scope[])=>s.includes("balance:debit");
 export default function LinkClient(){
  const [code,setCode]=useState(""),[stage,setStage]=useState<Stage>("enter"),[busy,setBusy]=useState(false),[error,setError]=useState("");
- const [pv,setPv]=useState<LinkPreview|null>(null),[scopes,setScopes]=useState<Scope[]>([]),[lim,setLim]=useState<LimitText|null>(null),[ack,setAck]=useState(false);
+ const [pv,setPv]=useState<LinkPreview|null>(null),[scopes,setScopes]=useState<Scope[]>([]),[lim,setLim]=useState<LimitText|null>(null),[ack,setAck]=useState(false),[mint,setMint]=useState<LimitText|null>(null);
  const words=code.trim().toLowerCase().split(/\s+/).filter(Boolean);
  async function find(e:React.FormEvent){
   e.preventDefault();if(busy||words.length!==4)return;setBusy(true);setError("");
   try{const p=await api<LinkPreview>("/api/app-links/preview",{method:"POST",body:{user_code:words.join(" ")}});
-   setPv(p);setScopes(SCOPE_ORDER.filter(s=>p.requested_scopes.includes(s)&&s!=="balance:debit"&&s!=="balance:credit"));setLim(limitText(p.limits));setAck(false);setStage("review");setCode("");}
+   setPv(p);setScopes(SCOPE_ORDER.filter(s=>p.requested_scopes.includes(s)&&s!=="balance:debit"&&s!=="balance:credit"));setLim(limitText(p.limits));setMint(p.mint_limits?limitText(p.mint_limits):null);setAck(false);setStage("review");setCode("");}
   catch(err){setError(errMsg(err,"That code did not work. Check the four words."));}
   finally{setBusy(false);}
  }
@@ -22,12 +22,12 @@ export default function LinkClient(){
  async function authorize(){
   if(!pv||!lim||busy)return;setError("");
   let body:ReturnType<typeof consentBody>;
-  try{body=consentBody(pv,scopes,lim,ack);}catch(err){setError(errMsg(err));return;}
+  try{body=consentBody(pv,scopes,lim,ack,mint??undefined);}catch(err){setError(errMsg(err));return;}
   setBusy(true);
   try{await api("/api/app-links/authorize",{method:"POST",body});setStage("done");setPv(null);}
   catch(err){setError(errMsg(err));}finally{setBusy(false);}
  }
- function deny(){if(busy)return;setPv(null);setLim(null);setScopes([]);setError("");setStage("denied");}
+ function deny(){if(busy)return;setPv(null);setLim(null);setMint(null);setScopes([]);setError("");setStage("denied");}
  return <main className="game-main settings app-link"><p className="eyebrow">CONNECT AN APP</p><h1>Link an app</h1>
   {stage==="enter"?<form onSubmit={find}>
    <p>An app showed you four words. Type them here to see what it is asking for. Nothing is shared until you approve.</p>
@@ -43,7 +43,10 @@ export default function LinkClient(){
    <fieldset className="settings-group" disabled={busy}><legend>Allow each of these, or none</legend>
     {SCOPE_ORDER.filter(s=>pv.requested_scopes.includes(s)).map(s=><label key={s} className="settings-row"><input type="checkbox" disabled={s==="balance:credit"&&!pv.app.credit_mode} checked={scopes.includes(s)} onChange={e=>toggle(s,e.target.checked)}/><span><strong>{SCOPE_INFO[s].label}</strong><small>{s==="balance:credit"?creditHint(pv.app.credit_mode):SCOPE_INFO[s].hint}</small></span></label>)}
    </fieldset>
-   {hasMoneyScope(scopes,pv.app.credit_mode)?<LimitFields value={lim} max={pv.limits} onChange={v=>{setLim(v);setAck(false);}} disabled={busy} legend="Play-money debit / reward limits"/>:null}
+   {pv.mint_limits&&mint?<>
+    {spend(scopes)?<LimitFields value={lim} max={pv.limits} onChange={v=>{setLim(v);setAck(false);}} disabled={busy} legend="Play-money debit limits"/>:null}
+    {scopes.includes("balance:credit")&&pv.app.credit_mode==="mint"?<LimitFields value={mint} max={pv.mint_limits} onChange={v=>{setMint(v);setAck(false);}} disabled={busy} legend="Play-money reward limits"/>:null}
+   </>:hasMoneyScope(scopes,pv.app.credit_mode)?<LimitFields value={lim} max={pv.limits} onChange={v=>{setLim(v);setAck(false);}} disabled={busy} legend="Play-money debit / reward limits"/>:null}
    {spend(scopes)?<label className="settings-row"><input type="checkbox" disabled={busy} checked={ack} onChange={e=>setAck(e.target.checked)}/><span><strong>I understand this app can spend my play money</strong><small>Up to the limits above. I can reduce or revoke this any time in Settings.</small></span></label>:null}
    <div className="app-actions"><button className="primary" disabled={busy||scopes.length===0||(spend(scopes)&&!ack)} onClick={authorize}>{busy?"Working…":"Approve selected"}</button><button disabled={busy} onClick={deny}>Deny</button></div>
    <small>Approval lasts 90 days. You can only lower limits later; raising them needs a new approval.</small>

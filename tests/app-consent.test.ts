@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {api,toCents,toDollars,type Scope} from "../app/app-api-client";
+import {api,toCents,toDollars,limitLabel,type Scope} from "../app/app-api-client";
 import {limitText,parseLimits} from "../app/limit-fields";
 import {consentBody,creditHint,hasMoneyScope,type LinkPreview} from "../app/app-consent";
 
@@ -90,4 +90,34 @@ test("browser API surfaces failed or invalid server JSON without pretending succ
   globalThis.fetch=async()=>new Response("not json",{status:502});
   await assert.rejects(api("/api/app-links"),/Something went wrong/);
  }finally{globalThis.fetch=original;}
+});
+
+test("scoped -1 unlimited: only where max is -1, never raises finite caps",()=>{
+ const max={per_operation_cents:-1,daily_cents:500000,lifetime_cents:5000000};
+ const ok=parseLimits({per_operation_cents:"-1",daily_cents:"100",lifetime_cents:"1000"},max);
+ assert.deepEqual(ok.limits,{per_operation_cents:-1,daily_cents:10000,lifetime_cents:100000});
+ assert.ok(parseLimits({per_operation_cents:"1",daily_cents:"-1",lifetime_cents:"1000"},max).error);
+ assert.ok(parseLimits({per_operation_cents:"1",daily_cents:"1",lifetime_cents:"-1"},max).error);
+ assert.ok(parseLimits({per_operation_cents:"-1",daily_cents:"5001",lifetime_cents:"50000"},max).error);
+ assert.ok(parseLimits({per_operation_cents:"-2",daily_cents:"1",lifetime_cents:"1"},max).error);
+ assert.ok(parseLimits({per_operation_cents:"-1",daily_cents:"1",lifetime_cents:"1"},{...max,per_operation_cents:100}).error);
+ assert.equal(limitText(max).per_operation_cents,"-1");
+ assert.equal(toCents("-1"),null);
+ assert.equal(limitLabel(-1),"unlimited");
+ assert.ok(parseLimits({per_operation_cents:"1000000",daily_cents:"1000000",lifetime_cents:"1000000"},{per_operation_cents:-1,daily_cents:-1,lifetime_cents:-1},100_000_000).error===undefined);
+ assert.ok(parseLimits({per_operation_cents:"1000000.01",daily_cents:"1",lifetime_cents:"1"},{per_operation_cents:-1,daily_cents:-1,lifetime_cents:-1},100_000_000).error);
+ assert.ok(parseLimits({per_operation_cents:"0",daily_cents:"1",lifetime_cents:"1"},{per_operation_cents:-1,daily_cents:-1,lifetime_cents:-1},100_000_000,{positive:true}).error);
+ assert.deepEqual(parseLimits({per_operation_cents:"-1",daily_cents:"-1",lifetime_cents:"-1"},{per_operation_cents:-1,daily_cents:-1,lifetime_cents:-1},100_000_000,{positive:true}).limits,{per_operation_cents:-1,daily_cents:-1,lifetime_cents:-1});
+});
+test("separate mint_limits sent only when preview provides them",()=>{
+ const p=preview();
+ assert.equal("mint_limits" in consentBody(p,["balance:credit"],limitText(p.limits),false),false);
+ p.mint_limits={per_operation_cents:-1,daily_cents:-1,lifetime_cents:-1};
+ const b=consentBody(p,["balance:credit"],limitText(p.limits),false);
+ assert.deepEqual(b.mint_limits,p.mint_limits);
+ assert.equal(b.limits.per_operation_cents,100000);
+ assert.equal("mint_limits" in consentBody(p,["profile"],limitText(p.limits),false),false);
+ assert.ok(consentBody(p,["balance:credit"],limitText(p.limits),false,{per_operation_cents:"1",daily_cents:"2",lifetime_cents:"3"}).mint_limits?.daily_cents===200);
+ p.mint_limits={per_operation_cents:100,daily_cents:200,lifetime_cents:300};
+ assert.throws(()=>consentBody(p,["balance:credit"],limitText(p.limits),false,{per_operation_cents:"-1",daily_cents:"2",lifetime_cents:"3"}),/Reward limits/);
 });

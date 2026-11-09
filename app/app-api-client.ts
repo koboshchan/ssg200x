@@ -27,7 +27,12 @@ export function toCents(text:string):number|null{
  return Number(whole)*100+Number(fraction.padEnd(2,"0"));
 }
 export const toDollars=(c:number)=>(c/100).toFixed(c%100===0?0:2);
+/** Limit caps: -1 means unlimited. Never use toCents for general money; these are limit-only. */
+export const UNLIMITED=-1;
+export const limitDollars=(c:number)=>c===UNLIMITED?"-1":toDollars(c);
+export const limitLabel=(c:number)=>c===UNLIMITED?"unlimited":money(c);
+export function limitCents(text:string):number|null{return text.trim()==="-1"?UNLIMITED:toCents(text);}
 export type Tx={transaction_id:string;direction:"debit"|"credit";credit_reason?:string;amount_cents:number;description:string;created_at:string};
-export type Grant={grant_id:string;app_id:string;app_name:string;external_subject:string;scopes:Scope[];limits:Limits;created_at:string;expires_at:string;revoked_at:string|null;todays_debit_cents:number;transactions:Tx[]};
+export type Grant={grant_id:string;app_id:string;app_name:string;external_subject:string;scopes:Scope[];limits:Limits;mint_limits?:Limits;created_at:string;expires_at:string;revoked_at:string|null;todays_debit_cents:number;transactions:Tx[]};
 export type AppView={app_id:string;client_id:string;name:string;description:string;website:string;status:"approved"|"suspended"|"deleted";approved_scopes:Scope[];credit_mode:"refunds"|"mint";limits:Limits;mint_limits:Limits;app_daily_cents:number;created_at:string;updated_at:string;owner_name?:string;credentials?:Cred[]};
 export type Cred={credential_id:string;prefix:string;created_at:string;expires_at:string;revoked_at:string|null};

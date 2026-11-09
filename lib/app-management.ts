@@ -2,7 +2,7 @@ import {randomUUID} from "node:crypto";
 import type {Db} from "mongodb";
 import type {Identity} from "./types";
 import {applications,credentials,grants,transactions,appIndexes,appTransaction,audit,type Application,type Credential,type Grant,type Transaction} from "./app-model";
-import {DEFAULT_LIMITS,ZERO_LIMITS,SCOPES,GRANT_TTL,registrationSchema,createSchema,DEFAULT_SCOPES,DEFAULT_APP_DAILY_CENTS,limitsSchema,scopesSchema,secret,digest,requireApp,withinLimits,type Limits} from "./app-policy";
+import {DEFAULT_LIMITS,ZERO_LIMITS,SCOPES,GRANT_TTL,registrationSchema,createSchema,DEFAULT_SCOPES,DEFAULT_APP_DAILY_CENTS,limitsSchema,mintLimitsSchema,budgetSchema,scopesSchema,secret,digest,requireApp,withinLimits,type Limits} from "./app-policy";
 import {z} from "zod";
 export function appView(a:Application){return {app_id:a._id,client_id:a.clientId,name:a.name,description:a.description,website:a.website,status:a.status,approved_scopes:a.approvedScopes,credit_mode:a.creditMode,limits:a.limits,mint_limits:a.mintLimits,app_daily_cents:a.appDailyCents,policy_version:a.policyVersion,created_at:a.createdAt,updated_at:a.updatedAt};}
 export function credentialView(c:Credential){return {credential_id:c._id,prefix:c.prefix,created_at:c.createdAt,expires_at:c.expiresAt,revoked_at:c.revokedAt};}
@@ -12,7 +12,7 @@ export async function registerApp(d:Db,who:Identity,input:unknown){
  requireApp(who.admin,"forbidden","Only admins can create applications.",403);
  const v=createSchema.parse(input);await appIndexes(d);
  const {approved_scopes,credit_mode,limits,mint_limits,app_daily_cents,...meta}=v,scopes=approved_scopes??[...DEFAULT_SCOPES],mode=credit_mode??"refunds";
- if(mode==="mint")requireApp(mint_limits&&Object.values(mint_limits).every(n=>n>0)&&scopes.includes("balance:credit"),"invalid_request","Minting requires positive mint caps and the credit scope.");
+ if(mode==="mint")requireApp(mint_limits&&Object.values(mint_limits).every(n=>n===-1||n>0)&&scopes.includes("balance:credit"),"invalid_request","Minting requires positive or unlimited mint caps and the credit scope.");
  else requireApp(!mint_limits,"invalid_request","Mint caps need credit_mode mint.");
  return appTransaction(d,async session=>{
  const count=await applications(d).countDocuments({ownerUserId:who.id,status:{$ne:"deleted"}},{session});requireApp(count<10,"limit_exceeded","At most ten active applications.",409);
@@ -30,15 +30,15 @@ export async function editApp(d:Db,who:Identity,id:string,input:unknown){
  await applications(d).replaceOne({_id:id},app,{session});await audit(d,who.id,"app_edited",id,{status:app.status},session);return {app:appView(app)};
  });
 }
-const manageSchema=z.object({status:z.enum(["approved","suspended","deleted"]),approved_scopes:scopesSchema.optional(),credit_mode:z.enum(["refunds","mint"]).optional(),limits:limitsSchema.optional(),mint_limits:limitsSchema.optional(),app_daily_cents:z.number().int().min(0).max(100_000_000).optional()}).strict();
+const manageSchema=z.object({status:z.enum(["approved","suspended","deleted"]),approved_scopes:scopesSchema.optional(),credit_mode:z.enum(["refunds","mint"]).optional(),limits:limitsSchema.optional(),mint_limits:mintLimitsSchema.optional(),app_daily_cents:budgetSchema.optional()}).strict();
 export async function manageApp(d:Db,who:Identity,id:string,input:unknown){
  requireApp(who.admin,"unavailable","Unavailable.",404);const v=manageSchema.parse(input);
  return appTransaction(d,async session=>{
  const app=await applications(d).findOne({_id:id},{session});requireApp(app&&app.status!=="deleted","unavailable","Application unavailable.",404);
  if(v.status==="approved"){requireApp(v.approved_scopes&&v.limits&&v.app_daily_cents!==undefined,"invalid_request","Updating policy requires explicit scopes and debit/app limits.");
- if(v.credit_mode==="mint")requireApp(v.mint_limits&&Object.values(v.mint_limits).every(n=>n>0)&&v.approved_scopes.includes("balance:credit"),"invalid_request","Minting requires explicit positive caps and credit approval.");}
+ if((v.credit_mode??app.creditMode)==="mint")requireApp(v.mint_limits&&Object.values(v.mint_limits).every(n=>n===-1||n>0)&&v.approved_scopes.includes("balance:credit"),"invalid_request","Minting requires explicit positive or unlimited caps and credit approval.");}
  app.status=v.status;app.approvedScopes=v.approved_scopes??app.approvedScopes;app.limits=v.limits??app.limits;app.appDailyCents=v.app_daily_cents??app.appDailyCents;app.creditMode=v.credit_mode??app.creditMode;app.mintLimits=app.creditMode==="mint"?(v.mint_limits??app.mintLimits):{...ZERO_LIMITS};app.policyVersion++;app.fence++;app.updatedAt=new Date();
- await applications(d).replaceOne({_id:id},app,{session});await audit(d,who.id,"app_managed",id,{status:app.status,scopes:app.approvedScopes,limits:app.limits,mintLimits:app.mintLimits},session);return {app:appView(app)};
+ await applications(d).replaceOne({_id:id},app,{session});await audit(d,who.id,"app_managed",id,{status:app.status,scopes:app.approvedScopes,limits:app.limits,mintLimits:app.mintLimits,appDailyCents:app.appDailyCents},session);return {app:appView(app)};
  });
 }
 export async function createCredential(d:Db,who:Identity,id:string,input:unknown){
@@ -62,13 +62,13 @@ export async function revokeCredential(d:Db,who:Identity,appId:string,id:string)
 export async function connectedGrantView(d:Db,g:Grant){
  const app=await applications(d).findOne({_id:g.appId}),day=new Date().toISOString().slice(0,10),row=await d.collection("app_usage").findOne({_id:("grant:"+g._id+":"+g.authorizationVersion+":debit:"+day) as never});
  const ts=await transactions(d).find({grantId:g._id,userId:g.userId}).sort({createdAt:-1}).limit(20).toArray();
- return {grant_id:g._id,app_id:g.appId,app_user_id:g.appUserId,app_name:app?.name??"Unavailable application",external_subject:g.externalSubject,scopes:g.scopes,limits:g.limits,created_at:g.createdAt,expires_at:g.expiresAt,revoked_at:g.revokedAt,todays_debit_cents:row?.amount??0,transactions:ts.map(transactionView)};
+ return {grant_id:g._id,app_id:g.appId,app_user_id:g.appUserId,app_name:app?.name??"Unavailable application",external_subject:g.externalSubject,scopes:g.scopes,limits:g.limits,...(g.mintLimits?{mint_limits:g.mintLimits}:{}),created_at:g.createdAt,expires_at:g.expiresAt,revoked_at:g.revokedAt,todays_debit_cents:row?.amount??0,transactions:ts.map(transactionView)};
 }
 export async function reduceGrant(d:Db,who:Identity,id:string,input:unknown,revoke=false){
- const v=revoke?null:z.object({limits:limitsSchema,scopes:scopesSchema.optional()}).strict().parse(input);
+ const v=revoke?null:z.object({limits:limitsSchema,mint_limits:mintLimitsSchema.optional(),scopes:scopesSchema.optional()}).strict().parse(input);
  const g=await appTransaction(d,async session=>{
  const grant=await grants(d).findOne({_id:id,userId:who.id},{session});requireApp(grant,"unavailable","Association unavailable.",404);
- if(v){requireApp(withinLimits(v.limits,grant.limits)&&(!v.scopes||v.scopes.every(s=>grant.scopes.includes(s))),"invalid_request","Increases require fresh consent.");grant.limits=v.limits;grant.scopes=v.scopes??grant.scopes;}else grant.revokedAt=new Date();
+ if(v){requireApp(withinLimits(v.limits,grant.limits)&&(!v.mint_limits||withinLimits(v.mint_limits,grant.mintLimits??grant.limits))&&(!v.scopes||v.scopes.every(s=>grant.scopes.includes(s))),"invalid_request","Increases require fresh consent.");if(v.mint_limits)grant.mintLimits=v.mint_limits;grant.limits=v.limits;grant.scopes=v.scopes??grant.scopes;}else grant.revokedAt=new Date();
  grant.fence++;await grants(d).replaceOne({_id:id},grant,{session});await audit(d,who.id,revoke?"grant_revoked":"grant_reduced",id,{},session);return grant;
  });return revoke?{revoked:true}:{grant:await connectedGrantView(d,g)};
 }

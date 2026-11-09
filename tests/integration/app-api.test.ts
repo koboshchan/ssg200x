@@ -67,3 +67,143 @@ test("distributed throttles across separate Mongo clients never exceed cap",asyn
 test("failed ledger insert atomically rolls back wallet, budgets and audit",async()=>{const x=await setup();await x.d.command({collMod:"app_transactions",validator:{amountCents:{$lt:0}},validationLevel:"strict"});try{await assert.rejects(()=>moveAppMoney(x.d,x.client,x.g.app_user_id,"debit",key(),input()));assert.equal((await conserved()).members[0].wallet,100000);assert.equal(await usage(x.d).countDocuments({}),0);assert.equal(await x.d.collection("app_audit").countDocuments({event:"money_committed"}),0);}finally{await x.d.command({collMod:"app_transactions",validator:{}});}});
 test("HTTP independent auth rejects cookies, disabled API, wrong client, CORS and redacts errors",async()=>{const x=await setup();const anonymous=await externalAppRoute(new Request(x.request.url,{headers:{cookie:"pretend-session=admin"}}));assert.equal(anonymous.status,401);const origin=await externalAppRoute(new Request(x.request.url,{headers:{...Object.fromEntries(x.request.headers),origin:"https://evil.test"}}));assert.equal(origin.status,403);assert.equal(origin.headers.get("access-control-allow-origin"),null);const before=process.env.APP_API_ENABLED;process.env.APP_API_ENABLED="false";try{assert.equal((await externalAppRoute(x.request)).status,503);}finally{process.env.APP_API_ENABLED=before;}assert.equal((await externalAppRoute(x.request)).status,200);const wrong=await externalAppRoute(new Request(x.request.url,{headers:{authorization:"Bearer "+x.c.secret,"x-client-id":"wrong"}}));assert.equal(wrong.status,401);const text=await wrong.text();assert.ok(text.includes("request_id"));assert.equal(text.includes(x.c.secret),false);});
 test("unknown commit connection result resolves once by durable key", {skip:process.env.APP_TEST_FAILPOINTS!=="true"},async()=>{const x=await setup(),k=key();await x.d.admin().command({configureFailPoint:"failCommand",mode:{times:1},data:{failCommands:["commitTransaction"],closeConnection:true}});try{await moveAppMoney(x.d,x.client,x.g.app_user_id,"debit",k,input());}catch{}finally{await x.d.admin().command({configureFailPoint:"failCommand",mode:"off"});}const t=await readTransaction(x.d,x.client,k,true);assert.equal(t.amount_cents,10000);assert.equal((await conserved()).members[0].wallet,90000);assert.equal(await transactions(x.d).countDocuments({}),1);});
+
+const unlimited={per_operation_cents:-1,daily_cents:-1,lifetime_cents:-1};
+const debitLimits={...L};
+async function reconsentUnlimited(x:Awaited<ReturnType<typeof setup>>,mint=true,debitCaps=debitLimits,mintLimits=unlimited,appDaily=-1){
+ const scopes=mint?["balance:debit","balance:credit"] as const:["balance:debit"] as const;
+ await manageApp(x.d,admin,x.reg.app.app_id,{status:"approved",approved_scopes:[...scopes],credit_mode:mint?"mint":"refunds",limits:debitCaps,app_daily_cents:appDaily,...(mint?{mint_limits:mintLimits}:{})});
+ const link=await createLink(x.d,x.client,{scopes:[...scopes],external_subject:"steam:a"}),p=await previewLink(x.d,alice,{user_code:link.user_code});
+ const g=await authorizeLink(x.d,alice,{confirmation_token:p.confirmation_token,scopes:[...scopes],limits:debitCaps,...(mint?{mint_limits:mintLimits}:{})});
+ return {p,g:g.grant};
+}
+test("explicit unlimited mint pays above legacy caps once, debit ceilings are unchanged",async()=>{
+ const x=await setup(),{p,g}=await reconsentUnlimited(x);
+ assert.deepEqual(p.mint_limits,unlimited);assert.deepEqual(p.limits,debitLimits);
+ const k=key(),body={...input(1_500_000),credit_reason:"mint"};
+ const first=await moveAppMoney(x.d,x.client,g.app_user_id,"credit",k,body);
+ assert.equal(first.replayed,false);assert.equal((await moveAppMoney(x.d,x.client,g.app_user_id,"credit",k,body)).replayed,true);
+ assert.equal((await conserved()).members[0].wallet,1_600_000);
+ assert.equal(await transactions(x.d).countDocuments({}),1);
+ assert.deepEqual((await transactions(x.d).findOne({}))!.limits,unlimited);
+ // Mint approval never widens debit consent or platform ceilings.
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,g.app_user_id,"debit",key(),input(500_001)),{code:"limit_exceeded"});
+ await moveAppMoney(x.d,x.client,g.app_user_id,"debit",key(),input(100_000));
+ assert.equal((await conserved()).members[0].wallet,1_500_000);
+ const counters=await usage(x.d).find({}).toArray();assert.ok(counters.some(c=>c.amount===1_500_000));assert.ok(counters.every(c=>c.amount>=0));
+});
+test("a finite grant or app or combined volume still constrains unlimited mint",async()=>{
+ for(const fence of ["grant","app","volume"]){
+  const x=await setup(),{g}=await reconsentUnlimited(x,true,debitLimits,unlimited,fence==="volume"?10000:-1);
+  if(fence==="grant")await reduceGrant(x.d,alice,g.grant_id,{limits:debitLimits,mint_limits:{...unlimited,per_operation_cents:10000}});
+  if(fence==="app")await applications(x.d).updateOne({_id:x.reg.app.app_id},{$set:{mintLimits:{...unlimited,per_operation_cents:10000}}});
+  await assert.rejects(()=>moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(10001),credit_reason:"mint"}),{code:"limit_exceeded"});
+  assert.equal(await transactions(x.d).countDocuments({}),0);assert.equal(await usage(x.d).countDocuments({}),0);
+  assert.equal((await conserved()).members[0].wallet,100000);
+  // Keep the same per-test DB clean for the next independent application.
+  for(const name of ["rooms","app_applications","app_credentials","app_grants","app_link_codes","app_previews","app_transactions","app_usage","app_throttles","app_audit","app_owners"])await x.d.collection(name).deleteMany({});
+  await visit(alice);await visit(bob);
+ }
+});
+test("unlimited approval and consent reductions stay explicit and generation-fenced",async()=>{
+ const x=await setup(),{g}=await reconsentUnlimited(x);
+ await reduceGrant(x.d,alice,g.grant_id,{limits:debitLimits,mint_limits:L});
+ await assert.rejects(()=>reduceGrant(x.d,alice,g.grant_id,{limits:debitLimits,mint_limits:unlimited}),{code:"invalid_request"});
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(100001),credit_reason:"mint"}),{code:"limit_exceeded"});
+ const link=await createLink(x.d,x.client,{scopes:["balance:credit"]}),p=await previewLink(x.d,alice,{user_code:link.user_code});
+ await manageApp(x.d,admin,x.reg.app.app_id,{status:"approved",approved_scopes:["balance:credit"],credit_mode:"mint",limits:L,mint_limits:L,app_daily_cents:5000000});
+ await assert.rejects(()=>authorizeLink(x.d,alice,{confirmation_token:p.confirmation_token,scopes:["balance:credit"],limits:L,mint_limits:unlimited}),{code:"unavailable"});
+});
+test("other application registration and legacy consent stay finite and refund-only",async()=>{
+ const x=await setup(),other=await registerApp(x.d,admin,{name:"Other app",description:"Unrelated",website:"https://example.test"});
+ assert.equal(other.app.credit_mode,"refunds");assert.deepEqual(other.app.limits,L);
+ assert.deepEqual(other.app.mint_limits,{per_operation_cents:0,daily_cents:0,lifetime_cents:0});assert.equal(other.app.app_daily_cents,5000000);
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,x.g.app_user_id,"credit",key(),{...input(),credit_reason:"mint"}));
+ await assert.rejects(()=>reduceGrant(x.d,alice,x.g.grant_id,{limits:{...L,per_operation_cents:-1}}),{name:"ZodError"});
+ // Admin-only review cannot be replaced by app-owner edits.
+ await assert.rejects(()=>manageApp(x.d,alice,x.reg.app.app_id,{status:"approved",approved_scopes:["balance:credit"],limits:debitLimits,mint_limits:unlimited,credit_mode:"mint",app_daily_cents:-1}),{code:"unavailable"});
+ await assert.rejects(()=>editApp(x.d,alice,x.reg.app.app_id,{mint_limits:unlimited}));
+});
+test("review rejects zero mint or debit daily sentinel and requires explicit retained-mint caps",async()=>{
+ const x=await setup();
+ const body={status:"approved",approved_scopes:["balance:credit"],credit_mode:"mint",limits:L,app_daily_cents:-1,mint_limits:unlimited};
+ for(const bad of [{...body,mint_limits:{...unlimited,daily_cents:0}},{...body,limits:{...L,daily_cents:-1}}])await assert.rejects(()=>manageApp(x.d,admin,x.reg.app.app_id,bad));
+ await manageApp(x.d,admin,x.reg.app.app_id,body);
+ await assert.rejects(()=>manageApp(x.d,admin,x.reg.app.app_id,{status:"approved",approved_scopes:["balance:credit"],limits:L,app_daily_cents:-1}),{code:"invalid_request"});
+});
+test("finite mint approval rejects unlimited preview consent and refunds remain debit-bounded",async()=>{
+ const x=await setup(["balance:credit","balance:debit"],alice,true),link=await createLink(x.d,x.client,{scopes:["balance:credit"]}),p=await previewLink(x.d,alice,{user_code:link.user_code});
+ assert.deepEqual(p.mint_limits,L);
+ await assert.rejects(()=>authorizeLink(x.d,alice,{confirmation_token:p.confirmation_token,scopes:["balance:credit"],limits:L,mint_limits:unlimited}),{code:"invalid_request"});
+ const debit=await moveAppMoney(x.d,x.client,x.g.app_user_id,"debit",key(),input(1000));
+ const {g}=await reconsentUnlimited(x);
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(1001),credit_reason:"refund",original_transaction_id:debit.body.transaction_id}),{code:"limit_exceeded"});
+ await moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(1000),credit_reason:"refund",original_transaction_id:debit.body.transaction_id});
+ await conserved();
+});
+test("repeated legacy shared-limit reductions also reduce mint authority",async()=>{
+ const x=await setup(["balance:credit","balance:debit"],alice,true);
+ assert.equal((await grants(x.d).findOne({_id:x.g.grant_id}))!.mintLimits,undefined);
+ for(const cap of [5000,1000]){
+  const reduced={per_operation_cents:cap,daily_cents:cap,lifetime_cents:cap};
+  await reduceGrant(x.d,alice,x.g.grant_id,{limits:reduced});
+  assert.equal((await grants(x.d).findOne({_id:x.g.grant_id}))!.mintLimits,undefined);
+ }
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,x.g.app_user_id,"credit",key(),{...input(1001),credit_reason:"mint"}),{code:"limit_exceeded"});
+ await moveAppMoney(x.d,x.client,x.g.app_user_id,"credit",key(),{...input(1000),credit_reason:"mint"});
+ await conserved();
+});
+test("finite mint daily and lifetime budgets survive unlimited per-operation approval",async()=>{
+ for(const field of ["daily_cents","lifetime_cents"] as const){
+  const x=await setup(),caps={...unlimited,[field]:1500},{g}=await reconsentUnlimited(x,true,debitLimits,caps);
+  await moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(1000),credit_reason:"mint"});
+  await assert.rejects(()=>moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(501),credit_reason:"mint"}),{code:"limit_exceeded"});
+  assert.equal(await transactions(x.d).countDocuments({}),1);await conserved();
+  for(const name of ["rooms","app_applications","app_credentials","app_grants","app_link_codes","app_previews","app_transactions","app_usage","app_throttles","app_audit","app_owners"])await x.d.collection(name).deleteMany({});
+  await visit(alice);await visit(bob);
+ }
+});
+test("finite combined app daily budget counts debit and unlimited mint together",async()=>{
+ const x=await setup(),{g}=await reconsentUnlimited(x,true,debitLimits,unlimited,1500);
+ await moveAppMoney(x.d,x.client,g.app_user_id,"debit",key(),input(1000));
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(501),credit_reason:"mint"}),{code:"limit_exceeded"});
+ await moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(500),credit_reason:"mint"});
+ assert.equal((await conserved()).members[0].wallet,99500);
+});
+test("unlimited mint still requires credit consent and live credential scope",async()=>{
+ const x=await setup(),{g}=await reconsentUnlimited(x);
+ await reduceGrant(x.d,alice,g.grant_id,{limits:L,scopes:["balance:debit"]});
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(1000),credit_reason:"mint"}),{code:"insufficient_scope"});
+ const fresh=await reconsentUnlimited(x);
+ await credentials(x.d).updateOne({_id:x.c.credential.credential_id},{$set:{scopes:["balance:debit"]}});
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,fresh.g.app_user_id,"credit",key(),{...input(1000),credit_reason:"mint"}),{code:"insufficient_scope"});
+ assert.equal(await transactions(x.d).countDocuments({}),0);
+});
+test("unlimited mint revocation blocks new issuance but preserves exact replay and generation conflicts",async()=>{
+ const x=await setup(),{g}=await reconsentUnlimited(x),k=key(),body={...input(1_500_000),credit_reason:"mint"};
+ await moveAppMoney(x.d,x.client,g.app_user_id,"credit",k,body);
+ await reduceGrant(x.d,alice,g.grant_id,{},true);
+ await reduceGrant(x.d,alice,g.grant_id,{},true);
+ assert.equal((await moveAppMoney(x.d,x.client,g.app_user_id,"credit",k,body)).replayed,true);
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),body),{code:"unavailable"});
+ await reconsentUnlimited(x);
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,g.app_user_id,"credit",k,body),{code:"idempotency_conflict"});
+ assert.equal(await transactions(x.d).countDocuments({}),1);
+ assert.equal((await conserved()).members[0].wallet,1_600_000);
+});
+test("legacy consent without mint_limits stays finite even under unlimited app approval",async()=>{
+ const x=await setup();await reconsentUnlimited(x);
+ const link=await createLink(x.d,x.client,{scopes:["balance:credit"],external_subject:"steam:a"}),p=await previewLink(x.d,alice,{user_code:link.user_code});
+ const {grant:g}=await authorizeLink(x.d,alice,{confirmation_token:p.confirmation_token,scopes:["balance:credit"],limits:L});
+ assert.equal(g.mint_limits,undefined);
+ await assert.rejects(()=>moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(100001),credit_reason:"mint"}),{code:"limit_exceeded"});
+ await moveAppMoney(x.d,x.client,g.app_user_id,"credit",key(),{...input(100000),credit_reason:"mint"});
+ assert.equal((await conserved()).members[0].wallet,200000);
+});
+test("only explicit admin registration can opt into unlimited mint and app volume",async()=>{
+ const d=await db(),body={name:"Mint rewards",description:"Explicit opt-in",website:"https://example.test",approved_scopes:["balance:credit"],credit_mode:"mint",mint_limits:unlimited,app_daily_cents:-1};
+ await assert.rejects(()=>registerApp(d,alice,body),{code:"forbidden"});
+ for(const bad of [{...body,approved_scopes:["balance:debit"]},{...body,mint_limits:undefined},{...body,mint_limits:{...unlimited,lifetime_cents:0}}])await assert.rejects(()=>registerApp(d,admin,bad));
+ const {app}=await registerApp(d,admin,body);
+ assert.deepEqual(app.mint_limits,unlimited);assert.equal(app.app_daily_cents,-1);assert.deepEqual(app.limits,L);
+});

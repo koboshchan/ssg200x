@@ -4,7 +4,7 @@ import {z} from "zod";
 import type {Identity,Room} from "./types";
 import {applications,grants,links,previews,appIndexes,appTransaction,audit,type Grant,type Link} from "./app-model";
 import {type AppClient,currentClient,fenceClient,effectiveScopes} from "./app-auth";
-import {LINK_TTL,GRANT_TTL,scopesSchema,limitsSchema,plain,normalizeAppCode,generateAppCode,secret,keyedDigest,digest,equalHash,requireApp,withinLimits,minLimits,DEFAULT_LIMITS} from "./app-policy";
+import {LINK_TTL,GRANT_TTL,scopesSchema,limitsSchema,mintLimitsSchema,plain,normalizeAppCode,generateAppCode,secret,keyedDigest,digest,equalHash,requireApp,withinLimits,minLimits,PLATFORM_LIMITS,PLATFORM_MINT_LIMITS,ZERO_LIMITS} from "./app-policy";
 import {connectedGrantView} from "./app-management";
 export async function appThrottle(d:Db,key:string,cap:number,window=60_000){
  const bucket=Math.floor(Date.now()/window),id=key+":"+bucket,c=d.collection<{_id:string;count:number;expiresAt:Date}>("app_throttles");
@@ -34,15 +34,18 @@ export async function previewLink(d:Db,who:Identity,input:unknown,source="untrus
  const app=await applications(d).findOne({_id:link.appId,status:"approved",policyVersion:link.policyVersion});requireApp(app,"unavailable","Code expired or unavailable.",404);
  const raw=secret(),expires=new Date(Math.min(link.expiresAt.getTime(),now.getTime()+120_000));
  await previews(d).insertOne({_id:digest("preview",raw),requestId:link._id,userId:who.id,appId:app._id,policyVersion:app.policyVersion,expiresAt:expires});
- return {confirmation_token:raw,app:{app_id:app._id,name:app.name,description:app.description,website:app.website,status:app.status,credit_mode:app.creditMode},requested_scopes:link.requestedScopes,external_subject:link.externalSubject,expires_at:expires,limits:minLimits(app.limits,DEFAULT_LIMITS),refund_after_revoke:true};
+ return {confirmation_token:raw,app:{app_id:app._id,name:app.name,description:app.description,website:app.website,status:app.status,credit_mode:app.creditMode},requested_scopes:link.requestedScopes,external_subject:link.externalSubject,expires_at:expires,limits:minLimits(app.limits,PLATFORM_LIMITS),mint_limits:app.creditMode==="mint"&&link.requestedScopes.includes("balance:credit")?minLimits(app.mintLimits,PLATFORM_MINT_LIMITS):{...ZERO_LIMITS},refund_after_revoke:true};
 }
 export async function authorizeLink(d:Db,who:Identity,input:unknown){
- const v=z.object({confirmation_token:z.string().length(43),scopes:scopesSchema,limits:limitsSchema}).strict().parse(input);
+ const v=z.object({confirmation_token:z.string().length(43),scopes:scopesSchema,limits:limitsSchema,mint_limits:mintLimitsSchema.optional()}).strict().parse(input);
  const result=await appTransaction(d,async session=>{
  const now=new Date(),preview=await previews(d).findOne({_id:digest("preview",v.confirmation_token),userId:who.id,expiresAt:{$gt:now}},{session});requireApp(preview,"unavailable","Confirmation expired or unavailable.",404);
  const link=await links(d).findOne({_id:preview.requestId,state:"pending",expiresAt:{$gt:now}},{session});requireApp(link,"unavailable","Code expired or unavailable.",404);
  const app=await applications(d).findOne({_id:link.appId,status:"approved",policyVersion:preview.policyVersion},{session});requireApp(app&&link.policyVersion===app.policyVersion,"unavailable","Application policy changed.",409);
- requireApp(v.scopes.every(s=>link.requestedScopes.includes(s)&&app.approvedScopes.includes(s))&&withinLimits(v.limits,app.limits)&&withinLimits(v.limits,DEFAULT_LIMITS),"invalid_request","Requested scopes or limits exceed approval.");
+ requireApp(v.scopes.every(s=>link.requestedScopes.includes(s)&&app.approvedScopes.includes(s))&&withinLimits(v.limits,app.limits)&&withinLimits(v.limits,PLATFORM_LIMITS),"invalid_request","Requested scopes or limits exceed approval.");
+ const mintLimits=v.mint_limits??v.limits;
+ if(v.scopes.includes("balance:credit")&&app.creditMode==="mint")requireApp(withinLimits(mintLimits,app.mintLimits)&&withinLimits(mintLimits,PLATFORM_MINT_LIMITS),"invalid_request","Requested reward limits exceed approval.");
+ else requireApp(!v.mint_limits||withinLimits(v.mint_limits,ZERO_LIMITS),"invalid_request","Reward limits require mint credit consent.");
  const room=await d.collection<Room>("rooms").findOne({_id:"main"},{session});requireApp(room?.members.some(m=>m.id===who.id&&m.approved&&!m.accessRevoked),"unavailable","Player unavailable.",403);
  // Registration credential must still be live and fences all auth-state races.
  const credential=(await import("./app-model")).credentials(d);
@@ -50,10 +53,10 @@ export async function authorizeLink(d:Db,who:Identity,input:unknown){
  await applications(d).updateOne({_id:app._id},{$inc:{fence:1}},{session});
  const old=await grants(d).findOne({appId:app._id,userId:who.id},{session});
  if(link.externalSubject){const bound=await grants(d).findOne({appId:app._id,externalSubject:link.externalSubject,revokedAt:null,expiresAt:{$gt:now}},{session});requireApp(!bound||bound.userId===who.id,"unavailable","External account already connected.",409);}
- const grant:Grant={_id:old?._id??randomUUID(),appId:app._id,userId:who.id,appUserId:old?.appUserId??randomUUID(),externalSubject:link.externalSubject,scopes:v.scopes,limits:v.limits,consentTextVersion:"ssg-app-consent-v1",policyVersion:app.policyVersion,authorizationVersion:randomUUID(),fence:(old?.fence??0)+1,createdAt:now,expiresAt:new Date(now.getTime()+GRANT_TTL),revokedAt:null};
+ const grant:Grant={_id:old?._id??randomUUID(),appId:app._id,userId:who.id,appUserId:old?.appUserId??randomUUID(),externalSubject:link.externalSubject,scopes:v.scopes,limits:v.limits,...(v.mint_limits?{mintLimits:v.mint_limits}:{}),consentTextVersion:"ssg-app-consent-v1",policyVersion:app.policyVersion,authorizationVersion:randomUUID(),fence:(old?.fence??0)+1,createdAt:now,expiresAt:new Date(now.getTime()+GRANT_TTL),revokedAt:null};
  await grants(d).replaceOne({_id:grant._id},grant,{upsert:true,session});
  requireApp((await links(d).updateOne({_id:link._id,state:"pending",expiresAt:{$gt:new Date()}},{$set:{state:"approved",grantId:grant._id,authorizationVersion:grant.authorizationVersion},$inc:{fence:1}},{session})).matchedCount,"unavailable","Code already consumed.",409);
- await previews(d).deleteOne({_id:preview._id},{session});await audit(d,who.id,"grant_consented",grant._id,{scopes:grant.scopes,limits:grant.limits,authorizationVersion:grant.authorizationVersion,policyVersion:app.policyVersion,refundAfterRevoke:true,refundWindowDays:90,consentTextVersion:"ssg-app-consent-v1",currencyDisclosure:"SSG simulation currency; not bank USD or withdrawable money",recurringDebitDisclosure:"Approved applications can spend repeatedly within consent limits without another prompt."},session);return grant;
+ await previews(d).deleteOne({_id:preview._id},{session});await audit(d,who.id,"grant_consented",grant._id,{scopes:grant.scopes,limits:grant.limits,...(grant.mintLimits?{mintLimits:grant.mintLimits}:{}),authorizationVersion:grant.authorizationVersion,policyVersion:app.policyVersion,refundAfterRevoke:true,refundWindowDays:90,consentTextVersion:"ssg-app-consent-v1",currencyDisclosure:"SSG simulation currency; not bank USD or withdrawable money",recurringDebitDisclosure:"Approved applications can spend repeatedly within consent limits without another prompt."},session);return grant;
  });return {grant:await connectedGrantView(d,result)};
 }
 export async function pollLink(d:Db,client:AppClient,id:string,input:unknown){

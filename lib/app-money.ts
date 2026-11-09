@@ -4,17 +4,17 @@ import type {Room} from "./types";
 import {assertRoom} from "./poker";
 import {applications,credentials,grants,transactions,usage,appIndexes,appTransaction,audit,RetryAppTransaction,type Transaction,type Grant} from "./app-model";
 import {type AppClient,currentClient,fenceClient,activeGrant,effectiveScopes} from "./app-auth";
-import {moneySchema,idempotencyDigest,digest,requireApp,minLimits,DEFAULT_LIMITS,type MoneyInput,type Limits} from "./app-policy";
+import {moneySchema,idempotencyDigest,digest,requireApp,minLimits,PLATFORM_LIMITS,PLATFORM_MINT_LIMITS,withinBudget,type MoneyInput,type Limits} from "./app-policy";
 import {transactionView} from "./app-management";
 import {appThrottle} from "./app-linking";
 function fingerprint(appUserId:string,operation:string,v:MoneyInput,generation:string){return digest("money-fingerprint",JSON.stringify(["v1",appUserId,operation,generation,v.amount_cents,v.description,v.external_reference,v.credit_reason??null,v.original_transaction_id??null]));}
 async function addBudget(d:Db,id:string,amount:number,limit:number,session:ClientSession){
  const c=usage(d),old=await c.findOne({_id:id},{session}),used=old?.amount??0;
- requireApp(Number.isSafeInteger(used+amount)&&used+amount<=limit,"limit_exceeded","Application or consent spending limit exceeded.",409);
+ requireApp(Number.isSafeInteger(used)&&used>=0&&withinBudget(used+amount,limit),"limit_exceeded","Application or consent spending limit exceeded.",409);
  await c.updateOne({_id:id},{$inc:{amount,count:1}},{upsert:true,session});
 }
 async function budgets(d:Db,appId:string,g:Grant,kind:"debit"|"mint",amount:number,limits:Limits,appLimits:Limits,appDaily:number,session:ClientSession){
- requireApp(amount<=limits.per_operation_cents,"limit_exceeded","Per-operation limit exceeded.",409);
+ requireApp(withinBudget(amount,limits.per_operation_cents),"limit_exceeded","Per-operation limit exceeded.",409);
  const day=new Date().toISOString().slice(0,10),base="grant:"+g._id+":"+g.authorizationVersion+":"+kind+":";
  await addBudget(d,base+day,amount,limits.daily_cents,session);await addBudget(d,base+"lifetime",amount,limits.lifetime_cents,session);
  // App-scoped daily volume applies to every new debit and minted credit together.
@@ -66,7 +66,7 @@ export async function moveAppMoney(d:Db,client:AppClient,appUserId:string,operat
  }else{
  g=await activeGrant(d,live,appUserId,operation==="debit"?"balance:debit":"balance:credit",session);
  if(operation==="credit")requireApp(live.app.creditMode==="mint","insufficient_scope","Arbitrary minting is disabled.",403);
- const limits=minLimits(DEFAULT_LIMITS,g.limits,operation==="debit"?live.app.limits:live.app.mintLimits);
+ const limits=operation==="debit"?minLimits(PLATFORM_LIMITS,g.limits,live.app.limits):minLimits(PLATFORM_MINT_LIMITS,g.mintLimits??g.limits,live.app.mintLimits);
  await budgets(d,live.app._id,g,operation==="debit"?"debit":"mint",v.amount_cents,limits,operation==="debit"?live.app.limits:live.app.mintLimits,live.app.appDailyCents,session);
  }
  // Updating the same grant row makes lowering limits/revocation serialize with new money.
@@ -82,7 +82,7 @@ export async function moveAppMoney(d:Db,client:AppClient,appUserId:string,operat
  assertRoom(r);
  const {_id,...fields}=r;Reflect.deleteProperty(fields,"chatMutationLock");fields.version=r.version+1;
  if(!(await d.collection<Room>("rooms").updateOne({_id,version:r.version},{$set:fields,$unset:{chatMutationLock:""}},{session})).matchedCount)throw new RetryAppTransaction();
- const t:Transaction={_id:randomUUID(),appId:live.app._id,credentialId:live.credential._id,grantId:g._id,authorizationVersion:g.authorizationVersion,userId:g.userId,appUserId,operation,creditReason:v.credit_reason,amountCents:v.amount_cents,signedDelta:delta,originalTransactionId:v.original_transaction_id,externalReference:v.external_reference,description:v.description,fingerprint:fingerprint(appUserId,operation,v,g.authorizationVersion),keyDigest,before,after,issuanceBefore,issuanceAfter:issuanceBefore+delta,roomVersion:r.version+1,limits:g.limits,policyVersion:live.app.policyVersion,createdAt:new Date(),responseVersion:1};
+ const t:Transaction={_id:randomUUID(),appId:live.app._id,credentialId:live.credential._id,grantId:g._id,authorizationVersion:g.authorizationVersion,userId:g.userId,appUserId,operation,creditReason:v.credit_reason,amountCents:v.amount_cents,signedDelta:delta,originalTransactionId:v.original_transaction_id,externalReference:v.external_reference,description:v.description,fingerprint:fingerprint(appUserId,operation,v,g.authorizationVersion),keyDigest,before,after,issuanceBefore,issuanceAfter:issuanceBefore+delta,roomVersion:r.version+1,limits:operation==="credit"&&!refund?(g.mintLimits??g.limits):g.limits,policyVersion:live.app.policyVersion,createdAt:new Date(),responseVersion:1};
  await transactions(d).insertOne(t,{session});await audit(d,live.app._id,"money_committed",t._id,{credentialId:live.credential._id,grantId:g._id,authorizationVersion:g.authorizationVersion,signedDelta:delta,requestKeyDigest:keyDigest},session);
  return {body:await response(d,live,t,session),replayed:false};
  });
