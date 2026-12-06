@@ -8,7 +8,7 @@ function GrantCard({g,onChange,onError}:{g:Grant;onChange:(g:Grant|null)=>void;o
  const expired=new Date(g.expires_at).getTime()<Date.now();
  async function save(){
   if(busy)return;
-  const r=parseLimits(lim,g.limits);if(!r.limits){onError(r.error!);return;}
+  const r=parseLimits(lim,g.limits,100_000_000);if(!r.limits){onError(r.error!);return;}
   let mintBody:Limits|undefined;if(g.mint_limits&&mint){const m=parseLimits(mint,g.mint_limits,100_000_000);if(!m.limits){onError("Reward limits: "+m.error);return;}mintBody=m.limits;}
   if(scopes.length===0){onError("Keep at least one permission, or disconnect the app.");return;}
   setBusy(true);

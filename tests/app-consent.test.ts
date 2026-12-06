@@ -120,4 +120,9 @@ test("separate mint_limits sent only when preview provides them",()=>{
  assert.ok(consentBody(p,["balance:credit"],limitText(p.limits),false,{per_operation_cents:"1",daily_cents:"2",lifetime_cents:"3"}).mint_limits?.daily_cents===200);
  p.mint_limits={per_operation_cents:100,daily_cents:200,lifetime_cents:300};
  assert.throws(()=>consentBody(p,["balance:credit"],limitText(p.limits),false,{per_operation_cents:"-1",daily_cents:"2",lifetime_cents:"3"}),/Reward limits/);
+ const unl={per_operation_cents:-1,daily_cents:-1,lifetime_cents:-1};
+ const pUnl={...preview(),limits:unl,mint_limits:unl};
+ const bUnl=consentBody(pUnl,["profile","balance:read","balance:debit","balance:credit"],limitText(pUnl.limits),true,limitText(pUnl.mint_limits));
+ assert.deepEqual(bUnl.limits,unl);
+ assert.deepEqual(bUnl.mint_limits,unl);
 });

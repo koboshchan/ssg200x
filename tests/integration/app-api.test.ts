@@ -119,16 +119,17 @@ test("other application registration and legacy consent stay finite and refund-o
  assert.equal(other.app.credit_mode,"refunds");assert.deepEqual(other.app.limits,L);
  assert.deepEqual(other.app.mint_limits,{per_operation_cents:0,daily_cents:0,lifetime_cents:0});assert.equal(other.app.app_daily_cents,5000000);
  await assert.rejects(()=>moveAppMoney(x.d,x.client,x.g.app_user_id,"credit",key(),{...input(),credit_reason:"mint"}));
- await assert.rejects(()=>reduceGrant(x.d,alice,x.g.grant_id,{limits:{...L,per_operation_cents:-1}}),{name:"ZodError"});
+ await assert.rejects(()=>reduceGrant(x.d,alice,x.g.grant_id,{limits:{...L,per_operation_cents:-1}}),{code:"invalid_request"});
  // Admin-only review cannot be replaced by app-owner edits.
  await assert.rejects(()=>manageApp(x.d,alice,x.reg.app.app_id,{status:"approved",approved_scopes:["balance:credit"],limits:debitLimits,mint_limits:unlimited,credit_mode:"mint",app_daily_cents:-1}),{code:"unavailable"});
  await assert.rejects(()=>editApp(x.d,alice,x.reg.app.app_id,{mint_limits:unlimited}));
 });
-test("review rejects zero mint or debit daily sentinel and requires explicit retained-mint caps",async()=>{
+test("review rejects zero mint or invalid debit sentinel and allows -1 unlimited debit caps",async()=>{
  const x=await setup();
- const body={status:"approved",approved_scopes:["balance:credit"],credit_mode:"mint",limits:L,app_daily_cents:-1,mint_limits:unlimited};
- for(const bad of [{...body,mint_limits:{...unlimited,daily_cents:0}},{...body,limits:{...L,daily_cents:-1}}])await assert.rejects(()=>manageApp(x.d,admin,x.reg.app.app_id,bad));
- await manageApp(x.d,admin,x.reg.app.app_id,body);
+ const body={status:"approved" as const,approved_scopes:["balance:credit","balance:debit"] as const,credit_mode:"mint" as const,limits:unlimited,app_daily_cents:-1,mint_limits:unlimited};
+ for(const bad of [{...body,mint_limits:{...unlimited,daily_cents:0}},{...body,limits:{...L,daily_cents:-2}}])await assert.rejects(()=>manageApp(x.d,admin,x.reg.app.app_id,bad));
+ const managed=await manageApp(x.d,admin,x.reg.app.app_id,body);
+ assert.deepEqual(managed.app.limits,unlimited);
  await assert.rejects(()=>manageApp(x.d,admin,x.reg.app.app_id,{status:"approved",approved_scopes:["balance:credit"],limits:L,app_daily_cents:-1}),{code:"invalid_request"});
 });
 test("finite mint approval rejects unlimited preview consent and refunds remain debit-bounded",async()=>{

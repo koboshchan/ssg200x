@@ -7,12 +7,12 @@ export const scopeSchema=z.enum(SCOPES);
 export const scopesSchema=z.array(scopeSchema).min(1).max(4).refine(s=>new Set(s).size===s.length,"Duplicate scope");
 export const MAX_CENTS=100_000_000;
 export const budgetSchema=z.number().int().min(-1).max(MAX_CENTS);
-export const limitsSchema=z.object({per_operation_cents:z.number().int().min(0).max(MAX_CENTS),daily_cents:z.number().int().min(0).max(MAX_CENTS),lifetime_cents:z.number().int().min(0).max(MAX_CENTS)}).strict();
+export const limitsSchema=z.object({per_operation_cents:budgetSchema,daily_cents:budgetSchema,lifetime_cents:budgetSchema}).strict();
 export const mintLimitsSchema=z.object({per_operation_cents:budgetSchema,daily_cents:budgetSchema,lifetime_cents:budgetSchema}).strict();
 export type Limits=z.infer<typeof limitsSchema>;
 // Registration defaults stay finite. Platform policy and explicit approval are separate.
 export const DEFAULT_LIMITS:Limits={per_operation_cents:100_000,daily_cents:500_000,lifetime_cents:5_000_000};
-export const PLATFORM_LIMITS:Limits={...DEFAULT_LIMITS};
+export const PLATFORM_LIMITS:Limits={per_operation_cents:-1,daily_cents:-1,lifetime_cents:-1};
 export const PLATFORM_MINT_LIMITS:Limits={per_operation_cents:-1,daily_cents:-1,lifetime_cents:-1};
 export const ZERO_LIMITS:Limits={per_operation_cents:0,daily_cents:0,lifetime_cents:0};
 export const LINK_TTL=600_000;

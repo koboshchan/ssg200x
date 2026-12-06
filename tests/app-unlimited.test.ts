@@ -6,7 +6,8 @@ test("sentinel-aware intersection never turns finite caps into unlimited",()=>{
  assert.deepEqual(minLimits(U,U),U);
  assert.deepEqual(minLimits(U,DEFAULT_LIMITS,U),DEFAULT_LIMITS);
  assert.deepEqual(minLimits({...U,per_operation_cents:0},U),{...U,per_operation_cents:0});
- assert.deepEqual(minLimits(PLATFORM_LIMITS,U),PLATFORM_LIMITS);
+ assert.deepEqual(minLimits(PLATFORM_LIMITS,U),U);
+ assert.deepEqual(minLimits(PLATFORM_LIMITS,DEFAULT_LIMITS),DEFAULT_LIMITS);
  assert.deepEqual(minLimits(PLATFORM_MINT_LIMITS,DEFAULT_LIMITS),DEFAULT_LIMITS);
  assert.throws(()=>minLimits());
 });
@@ -17,10 +18,11 @@ test("unlimited can be reduced but finite consent never becomes unlimited",()=>{
  assert.equal(withinLimits(U,U),true);
  assert.equal(withinLimits({...DEFAULT_LIMITS,daily_cents:-2},U),false);
 });
-test("only explicit mint/app budgets allow -1; all debit caps stay finite",()=>{
- assert.equal(limitsSchema.safeParse({...DEFAULT_LIMITS,per_operation_cents:-1}).success,false);
- assert.equal(limitsSchema.safeParse(U).success,false);
+test("all debit, mint, and app budgets allow -1 unlimited while rejecting invalid sentinels",()=>{
+ assert.equal(limitsSchema.safeParse({...DEFAULT_LIMITS,per_operation_cents:-1}).success,true);
+ assert.equal(limitsSchema.safeParse(U).success,true);
  assert.equal(mintLimitsSchema.safeParse(U).success,true);
+ assert.equal(limitsSchema.safeParse({...DEFAULT_LIMITS,per_operation_cents:-2}).success,false);
  for(const invalid of [-2,-1.01,Infinity,NaN,"-1",100_000_001]){
   assert.equal(budgetSchema.safeParse(invalid).success,false);
  }

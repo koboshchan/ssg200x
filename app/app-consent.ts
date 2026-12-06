@@ -13,7 +13,7 @@ export function consentBody(p:LinkPreview,scopes:Scope[],text:LimitText,ack:bool
  if(!scopes.length||new Set(scopes).size!==scopes.length||scopes.some(s=>!SCOPE_ORDER.includes(s)||!p.requested_scopes.includes(s)))throw new Error("Select at least one requested permission.");
  if(scopes.includes("balance:credit")&&!p.app.credit_mode)throw new Error("This app did not provide its credit policy. Request a new code before allowing credits.");
  if(scopes.includes("balance:debit")&&!ack)throw new Error("Confirm the play-money spending permission first.");
- const r=parseLimits(text,p.limits);if(!r.limits)throw new Error(r.error);
+ const r=parseLimits(text,p.limits,100_000_000);if(!r.limits)throw new Error(r.error);
  const body:{confirmation_token:string;scopes:Scope[];limits:Limits;mint_limits?:Limits}={confirmation_token:p.confirmation_token,scopes:[...scopes],limits:{...r.limits}};
  if(p.mint_limits&&p.app.credit_mode==="mint"&&scopes.includes("balance:credit")){
   const m=parseLimits(mintText??limitText(p.mint_limits),p.mint_limits,100_000_000);if(!m.limits)throw new Error("Reward limits: "+m.error);

@@ -1,6 +1,6 @@
 "use client";
 import {useCallback,useEffect,useState} from "react";
-import {api,errMsg,when,SCOPE_INFO,SCOPE_ORDER,type AppView,type Cred,type Scope} from "./app-api-client";
+import {api,errMsg,limitLabel,when,SCOPE_INFO,SCOPE_ORDER,type AppView,type Cred,type Scope} from "./app-api-client";
 import AppDeleteConfirmation from "./app-delete-confirmation";
 import ErrorNote from "./error-note";
 type Detail={app:AppView;credentials:Cred[];linked_user_count:number};
@@ -19,7 +19,7 @@ function AppCard({id,onError,onGone}:{id:string;onError:(m:string)=>void;onGone:
  const base="/api/developer/apps/"+encodeURIComponent(id);
  return <li className="app-card"><div className="app-card-head"><div><strong>{a.name}</strong><small className="app-url">{a.website}</small></div><span className={"app-status app-"+a.status}>{STATUS[a.status]??a.status}</span></div>
   <p>{a.description}</p>
-  <p className="app-usage">Client ID <code>{a.client_id}</code>. {d.linked_user_count} linked {d.linked_user_count===1?"user":"users"}.{a.status==="approved"?" Spend cap "+(a.limits.per_operation_cents/100)+" per purchase.":""}</p>
+  <p className="app-usage">Client ID <code>{a.client_id}</code>. {d.linked_user_count} linked {d.linked_user_count===1?"user":"users"}.{a.status==="approved"?" Spend cap "+limitLabel(a.limits.per_operation_cents)+" per purchase.":""}</p>
   <div className="app-actions"><button disabled={busy} onClick={()=>run(async()=>{const j=await api<{secret:string}>(base+"/credentials",{method:"POST",body:{}});setSecret(j.secret);})}>New credential</button></div>
   {a.status==="suspended"?<small>An admin suspended this app. It cannot link or spend until reactivated.</small>:null}
   {secret?<Secret secret={secret} onClose={()=>setSecret(null)}/>:null}
