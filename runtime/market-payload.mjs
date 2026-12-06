@@ -1,4 +1,4 @@
-import {liqPrice,netPnl,equity} from "./market-valuation.mjs";
+import {liqPrice,holdingValue,positionEquity,positionValuation} from "./market-valuation.mjs";
 import {hideFromLeaderboard} from "./leaderboard-privacy.mjs";
 import {roomFeeRates,positionFeeRates} from "./perp-fee-policy.mjs";
 /** Provider calendar metadata only, independent of quote/worker freshness.
@@ -24,15 +24,14 @@ export function stockCalendarHours(state,now=Date.now()) {
 export function marketPayload(room,userId,now=Date.now()) {
  const member=room.members.find(m=>m.id===userId);if(!member)return null;
  const quotes=Object.fromEntries(Object.entries(room.quotes||{}).filter(([,q])=>q&&Number.isSafeInteger(q.micro)&&q.micro>0&&Number.isSafeInteger(q.at)).map(([s,q])=>[s,{micro:q.micro,at:q.at,...(q.cryptoGeneration?{cryptoGeneration:q.cryptoGeneration}:{})}]));
- const spotMark=symbol=>symbol.includes("/")||(room.marketSymbols?.forex??[]).includes(symbol)?room.forexQuotes?.[symbol]?.usdMicro:quotes[symbol]?.micro;
- const holdings=(member.holdings||[]).map(h=>({symbol:h.symbol,units:h.units,cost:h.cost,value:quotes[h.symbol]?Number(BigInt(h.units)*BigInt(spotMark(h.symbol))/1_000_000_000_000n):h.cost}));
+ const valuationRoom={...room,quotes};
+ const holdings=(member.holdings||[]).map(h=>({symbol:h.symbol,units:h.units,cost:h.cost,value:holdingValue(valuationRoom,h)}));
  const positions=(member.positions||[]).map(p=>{
-  const mark=quotes[p.symbol]?.micro;
-  return {revision:p.revision??0,id:p.id,symbol:p.symbol,side:p.side,margin:p.margin,...(p.postedMargin!==undefined?{postedMargin:p.postedMargin}:{}),...(p.collateral!==undefined?{collateral:p.collateral}:{}),leverage:p.leverage,entry:p.entry,opened:p.opened,feePpm:p.feePpm||0,...positionFeeRates(p),...(p.closingFeeMode!==undefined?{closingFeeMode:p.closingFeeMode}:{}),openingFee:p.openingFee||0,...(p.takeProfit!==undefined?{takeProfit:p.takeProfit}:{}),...(p.stopLoss!==undefined?{stopLoss:p.stopLoss}:{}),liquidation:liqPrice(p),pnl:mark?netPnl(p,mark):-(p.openingFee||0),equity:mark?equity(p,mark):(p.collateral??p.margin)};
+  return {revision:p.revision??0,id:p.id,symbol:p.symbol,side:p.side,margin:p.margin,...(p.postedMargin!==undefined?{postedMargin:p.postedMargin}:{}),...(p.collateral!==undefined?{collateral:p.collateral}:{}),leverage:p.leverage,entry:p.entry,opened:p.opened,feePpm:p.feePpm||0,...positionFeeRates(p),...(p.closingFeeMode!==undefined?{closingFeeMode:p.closingFeeMode}:{}),openingFee:p.openingFee||0,...(p.takeProfit!==undefined?{takeProfit:p.takeProfit}:{}),...(p.stopLoss!==undefined?{stopLoss:p.stopLoss}:{}),liquidation:liqPrice(p),...positionValuation(valuationRoom,p)};
  });
  const netWorthFor=m=>{
-  const spot=(m.holdings||[]).reduce((n,h)=>n+(quotes[h.symbol]?Number(BigInt(h.units)*BigInt(spotMark(h.symbol))/1_000_000_000_000n):h.cost),0);
-  const perps=(m.positions||[]).reduce((n,p)=>n+(quotes[p.symbol]?equity(p,quotes[p.symbol].micro):(p.collateral??p.margin)),0);
+  const spot=(m.holdings||[]).reduce((n,h)=>n+holdingValue(valuationRoom,h),0);
+  const perps=(m.positions||[]).reduce((n,p)=>n+positionEquity(valuationRoom,p),0);
   const poker=[room,...["02","03"].flatMap(id=>room.pokerTables?.[id]?[room.pokerTables[id]]:[])].reduce((n,t)=>n+(t.seats||[]).reduce((sum,s)=>sum+(s?.userId===m.id?s.stack+s.committed:0),0),0);
   const blackjack=["lounge","salon","terrace"].reduce((sum,id)=>{const b=room.blackjackTables?.tables?.[id];if(!b||b.phase==="settled")return sum;return sum+b.seats.reduce((n,s)=>n+(!s||s.userId!==m.id?0:b.phase==="betting"?s.bet:s.hands.reduce((v,h)=>v+h.bet,0)),0);},0);
   const roulette=(room.roulette?.bets||[]).reduce((n,w)=>n+(w.userId===m.id?w.bet.amount:0),0);

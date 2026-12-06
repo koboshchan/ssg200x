@@ -1,5 +1,5 @@
-import {pnl,liqPrice,liquidatable,netPnl,equity} from "../runtime/market-valuation.mjs";
-export {pnl,liqPrice,liquidatable,netPnl,equity} from "../runtime/market-valuation.mjs";
+import {pnl,liqPrice,liquidatable,netPnl,equity,holdingValue,positionEquity} from "../runtime/market-valuation.mjs";
+export {pnl,liqPrice,liquidatable,netPnl,equity,holdingValue,positionValuation} from "../runtime/market-valuation.mjs";
 import {cryptoExecutable} from "./crypto-policy";
 import {forexLiveConfigured,forexMonotonic,forexClockDomain} from "./forex-config";
 import {forexDecision} from "./forex-policy";
@@ -162,4 +162,4 @@ export function spin(r:Room,who:Identity,bets:Bet[],n=randomInt(37),id:string=ra
 export function assetsBook(m:Member){return (m.holdings||[]).reduce((n,h)=>n+h.cost,0)+(m.positions||[]).reduce((n,p)=>n+(p.collateral??p.margin),0);}
 export function assetsMarket(r:Room,m:Member){
  const quotes={...r.quotes};for(const symbol of Object.keys(quotes) as Symbol[])if(delistedSymbol(symbol,r)&&!legacyQuote(r,symbol))delete quotes[symbol];
- r={...r,quotes};return (m.holdings||[]).reduce((n,h)=>n+(r.quotes?.[h.symbol]?value(h.units,spotMark(r,h.symbol)!):h.cost),0)+(m.positions||[]).reduce((n,p)=>n+(r.quotes?.[p.symbol]?equity(p,r.quotes[p.symbol]!.micro):(p.collateral??p.margin)),0);}
+ r={...r,quotes};return (m.holdings||[]).reduce((n,h)=>n+holdingValue(r,h),0)+(m.positions||[]).reduce((n,p)=>n+positionEquity(r,p),0);}

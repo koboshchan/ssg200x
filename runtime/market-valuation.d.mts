@@ -1,6 +1,10 @@
-import type {Position} from "../lib/finance";
+import type {Holding,Position} from "../lib/finance";
+import type {Room} from "../lib/types";
 export function pnl(p:Position,mark:number): number;
 export function liqPrice(p:Position): number;
 export function liquidatable(p:Position,mark:number): boolean;
 export function netPnl(p:Position,mark:number): number;
 export function equity(p:Position,mark:number): number;
+export function holdingValue(room:Room,holding:Holding): number;
+export function positionEquity(room:Room,position:Position): number;
+export function positionValuation(room:Room,position:Position): {pnl:number;equity:number};
